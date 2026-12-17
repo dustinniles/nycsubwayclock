@@ -39,11 +39,24 @@ class Config:
     DIRECTION_NORTH_LABEL: str = os.getenv("DIRECTION_NORTH_LABEL", "Ma")
     DIRECTION_SOUTH_LABEL: str = os.getenv("DIRECTION_SOUTH_LABEL", "Bk")
 
+    # Minutes it takes to walk to the platform. Countdowns at the walk time turn green ("leave now"),
+    # one minute less turns red ("run"), and trains you can't make are dimmed. 0 disables.
+    WALK_MINUTES: int = int(os.getenv("WALK_MINUTES", "0"))
+
     # Timing (seconds)
     DISPLAY_REFRESH_CYCLE: int = int(os.getenv("DISPLAY_REFRESH_CYCLE", "5"))
     CACHE_TTL_SECONDS: int = int(os.getenv("CACHE_TTL_SECONDS", "15"))
     STALE_CACHE_MAX_SECONDS: int = int(os.getenv("STALE_CACHE_MAX_SECONDS", "300"))
     HTTP_TIMEOUT_SECONDS: int = int(os.getenv("HTTP_TIMEOUT_SECONDS", "10"))
+    ALERTS_REFRESH_SECONDS: int = int(os.getenv("ALERTS_REFRESH_SECONDS", "60"))
+
+    # Home Assistant via MQTT (disabled unless MQTT_HOST is set)
+    MQTT_HOST: str = os.getenv("MQTT_HOST", "").strip()
+    MQTT_PORT: int = int(os.getenv("MQTT_PORT", "1883"))
+    MQTT_USERNAME: str = os.getenv("MQTT_USERNAME", "")
+    MQTT_PASSWORD: str = os.getenv("MQTT_PASSWORD", "")
+    MQTT_DISCOVERY_PREFIX: str = os.getenv("MQTT_DISCOVERY_PREFIX", "homeassistant")
+    MQTT_BASE_TOPIC: str = os.getenv("MQTT_BASE_TOPIC", "subwayclock")
 
     # Matrix hardware configuration
     MATRIX_ROWS: int = int(os.getenv("MATRIX_ROWS", "32"))
@@ -97,6 +110,8 @@ class Config:
             "MATRIX_CHAIN_LENGTH": (1, 16),
             "MAX_MINUTES_AWAY": (1, 120),
             "MAX_TRAINS_PER_DIRECTION": (1, 10),
+            "WALK_MINUTES": (0, 60),
+            "MQTT_PORT": (1, 65535),
         }
         for name, (lo, hi) in ranges.items():
             value = getattr(cls, name)
@@ -108,6 +123,7 @@ class Config:
             "CACHE_TTL_SECONDS": 0,
             "STALE_CACHE_MAX_SECONDS": 0,
             "HTTP_TIMEOUT_SECONDS": 1,
+            "ALERTS_REFRESH_SECONDS": 10,
             "MATRIX_LIMIT_REFRESH_HZ": 0,
         }
         for name, lo in minimums.items():

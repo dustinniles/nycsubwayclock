@@ -11,6 +11,10 @@ Display real-time NYC subway arrival times on an LED matrix using a Raspberry Pi
 - **Station-based configuration** — show every train stopping at your station, including rerouted trains (e.g., F trains running on C line tracks during service changes)
 - Supports **all NYC subway routes** with the MTA's official route colors, including express diamonds (6, 7, F express) and shuttles
 - Direction-based display showing both directions simultaneously
+- **Delay badges**: a ⚠️ next to any train whose line has an active MTA delay alert (per direction when the MTA says which)
+- **Clear empty states**: "No trains" (all is well, there just aren't any), "No svc" (a suspension covers your station), "No data" (the MTA feed for your line is failing), or "Offline" (every feed is failing, so it's probably your network)
+- **Walk time**: set how long it takes to reach the platform, and countdowns turn green when it's time to leave, red when you'll have to run, and dim when you can't make it
+- **Home Assistant** integration over MQTT: arrivals, statuses, and per-line delay sensors, plus display on/off and brightness controls
 - Countdowns are computed every refresh from predicted arrival times, so they stay accurate between feed updates
 - Lightweight enough for a Raspberry Pi: feeds are fetched concurrently with timeouts and cached
 - Easy configuration via `.env` file — no code editing required
@@ -62,10 +66,13 @@ nycsubwayclock/
 ├── main.py                 # Main application entry point
 ├── config.py               # Configuration management with validation
 ├── .env.example            # Configuration template (copy to .env)
+├── board.py                # What each row shows (trains, delays, status), shared by display and HA
+├── home_assistant.py       # MQTT bridge to Home Assistant (discovery, sensors, controls)
 ├── find_stop.py            # Look up stop IDs by station name
 ├── nycsubwayclock.service  # systemd unit for running 24/7
 ├── train_times/            # Subway data fetching module
-│   └── fetch.py            # Concurrent GTFS-RT feed fetching with per-feed caching
+│   ├── fetch.py            # Concurrent GTFS-RT feed fetching with per-feed caching
+│   └── alerts.py           # MTA service alerts (delays, suspensions)
 ├── display/                # LED matrix display module
 │   └── update.py           # Display rendering (DisplayManager class)
 ├── tests/                  # Unit tests (python -m unittest discover -s tests -t .)
@@ -177,12 +184,16 @@ All configuration is done through the `.env` file. See `.env.example` for full d
 | `STOP_IDS` | Comma-separated platform stop IDs (each ending in N or S) | A44N,A44S |
 | `MAX_TRAINS_PER_DIRECTION` | Maximum trains to show per direction (fewer if they don't fit) | 3 |
 | `MAX_MINUTES_AWAY` | Maximum minutes out to show (1-120) | 30 |
+| `WALK_MINUTES` | Minutes to walk to the platform; colors countdowns by whether you can make it (0 = off) | 0 |
 | `DIRECTION_NORTH_LABEL` | Label for northbound direction (2 letters) | Ma |
 | `DIRECTION_SOUTH_LABEL` | Label for southbound direction (2 letters) | Bk |
 | `DISPLAY_REFRESH_CYCLE` | Seconds between display refreshes | 5 |
 | `CACHE_TTL_SECONDS` | How long to cache MTA feed data | 15 |
 | `STALE_CACHE_MAX_SECONDS` | Max age of a feed's last good data to keep showing during outages | 300 |
 | `HTTP_TIMEOUT_SECONDS` | Timeout for each MTA feed request | 10 |
+| `ALERTS_REFRESH_SECONDS` | How often to check MTA service alerts | 60 |
+| `MQTT_HOST` / `MQTT_PORT` | MQTT broker for Home Assistant (empty = disabled) | (unset) / 1883 |
+| `MQTT_USERNAME` / `MQTT_PASSWORD` | MQTT credentials | (unset) |
 | `MATRIX_ROWS` | LED matrix rows | 32 |
 | `MATRIX_COLS` | LED matrix columns | 64 |
 | `MATRIX_CHAIN_LENGTH` | Number of chained panels | 2 |
@@ -195,6 +206,21 @@ All configuration is done through the `.env` file. See `.env.example` for full d
 | `FONT_PATH` | Path to font file (relative paths are from the project directory) | MTA.ttf |
 | `FONT_SIZE` | Font size in pixels | 16 |
 | `LOG_LEVEL` | Logging level (DEBUG, INFO, WARNING, ERROR) | INFO |
+
+## Home Assistant
+
+Set `MQTT_HOST` (and credentials) in `.env` to connect to your MQTT broker, such as Home Assistant's Mosquitto add-on. The clock registers a **Subway Clock** device through MQTT discovery:
+
+| Entity | What it is |
+|--------|-----------|
+| `switch.subway_clock_display` | Turn the panel off and on. The clock keeps fetching while off, so the sensors stay current. The last command is remembered across restarts. |
+| `number.subway_clock_brightness` | Panel brightness, 0-100 |
+| `sensor.subway_clock_north_next` / `_south_next` | Minutes to the next train; the attributes list every train shown, with routes and delay flags |
+| `sensor.subway_clock_north_status` / `_south_status` | `ok`, `no_trains`, `no_service`, `no_data`, or `offline` (same as the sign) |
+| `binary_sensor.subway_clock_delays` | On when any line serving your station has a delay alert; the attributes include the alert text |
+| `binary_sensor.subway_clock_<route>_delays` | One per line seen at your station (e.g. `binary_sensor.subway_clock_c_delays`) |
+
+All entities go unavailable if the clock stops. Presence-based rules (e.g. turning the panel off when nobody's home) belong in Home Assistant automations that toggle the display switch.
 
 ## Customization Examples
 

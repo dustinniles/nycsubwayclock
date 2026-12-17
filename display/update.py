@@ -2,6 +2,7 @@ import logging
 
 from PIL import Image, ImageDraw, ImageFont
 
+from board import STATUS_NO_DATA, STATUS_NO_SERVICE, STATUS_NO_TRAINS, STATUS_OFFLINE
 from config import Config
 
 logger = logging.getLogger(__name__)
@@ -34,6 +35,28 @@ DEFAULT_COLOR = "#7C858C"
 
 WHITE = (255, 255, 255)
 BLACK = (0, 0, 0)
+GO_COLOR = (40, 220, 80)      # walk time: leave now
+HURRY_COLOR = (255, 40, 40)   # one minute less: run, you might miss it
+DIM_FACTOR = 0.3              # trains you can't make
+
+STATUS_TEXT = {
+    STATUS_NO_TRAINS: "No trains",
+    STATUS_NO_SERVICE: "No svc",
+    STATUS_NO_DATA: "No data",
+    STATUS_OFFLINE: "Offline",
+}
+
+# Delay badge: a warning sign drawn pixel by pixel (Y = yellow, K = black)
+WARNING_COLOR = (255, 200, 0)
+WARNING_ICON = (
+    "...Y...",
+    "..YKY..",
+    ".YYKYY.",
+    ".YYYYY.",
+    "YYYKYYY",
+    "YYYYYYY",
+)
+BADGE_EXTRA_WIDTH = 3  # extra room given to a delayed train so the badge clears the time
 
 
 def hex_to_rgb(hex_color):
@@ -55,6 +78,10 @@ def route_style(route_id):
     fill = hex_to_rgb(ROUTE_COLORS.get(base, DEFAULT_COLOR))
     text = BLACK if base in DARK_TEXT_ROUTES else WHITE
     return base[0], fill, text, is_express
+
+
+def dim(color, factor=DIM_FACTOR):
+    return tuple(int(c * factor) for c in color)
 
 
 def route_color_rgb(route_id):
@@ -85,6 +112,9 @@ class DisplayManager:
         self.image = Image.new("RGB", (self.width, self.height))
         self.draw = ImageDraw.Draw(self.image)
 
+        self.power = True
+        self.brightness = self.config.MATRIX_BRIGHTNESS
+
         self.matrix = None
         self.offscreen_canvas = None
         if HAS_MATRIX and not self.config.SIMULATE_DISPLAY:
@@ -113,9 +143,11 @@ class DisplayManager:
     def _text_width(self, text):
         return int(self.font.getlength(text))
 
-    def _draw_bullet(self, x, y, route_id):
+    def _draw_bullet(self, x, y, route_id, dimmed=False):
         """Draw a route bullet: a circle (or diamond for express) in the route color with its letter centered."""
         letter, fill, text_color, is_express = route_style(route_id)
+        if dimmed:
+            fill, text_color = dim(fill), dim(text_color)
 
         left = x + self.circle_offset
         top = y + self.circle_offset
@@ -139,66 +171,125 @@ class DisplayManager:
             fill=text_color,
         )
 
-    def _draw_row(self, trains, y, label):
-        """Draw the direction label at the left and as many (bullet + time) entries as fit, right-justified."""
-        self.draw.text((0, y), label, font=self.font, fill=WHITE)
-        label_width = self._text_width(label)
+    def _draw_warning(self, x, y):
+        """Draw the delay badge with its top-left corner at (x, y), with a black outline to separate it."""
+        icon_pixels = {
+            (x + dx, y + dy): ch
+            for dy, line in enumerate(WARNING_ICON)
+            for dx, ch in enumerate(line)
+            if ch != "."
+        }
+        for (px, py) in icon_pixels:
+            for nx, ny in ((px - 1, py), (px + 1, py), (px, py - 1), (px, py + 1)):
+                if (nx, ny) not in icon_pixels and 0 <= nx < self.width and 0 <= ny < self.height:
+                    self.image.putpixel((nx, ny), BLACK)
+        for (px, py), ch in icon_pixels.items():
+            if 0 <= px < self.width and 0 <= py < self.height:
+                self.image.putpixel((px, py), WARNING_COLOR if ch == "Y" else BLACK)
 
-        if not trains:
-            self.draw.text((label_width + 3 * self.space_width, y), "No trains", font=self.font, fill=WHITE)
+    def _time_style(self, minutes):
+        """
+        Return (countdown color, dimmed) based on whether you can still make the train.
+
+        With WALK_MINUTES set: the walk time itself is "leave now" (green), one minute less is
+        "run" (red), and anything sooner is dimmed. Without it, every countdown is white.
+        """
+        walk = self.config.WALK_MINUTES
+        if not walk or minutes > walk:
+            return WHITE, False
+        if minutes == walk:
+            return GO_COLOR, False
+        if minutes == walk - 1:
+            return HURRY_COLOR, False
+        return dim(WHITE), True
+
+    def _segment_width(self, train, first):
+        width = self.bullet_width + self._text_width(f" {train.minutes}m")
+        if train.delayed:
+            width += BADGE_EXTRA_WIDTH
+        return width if first else width + self.space_width
+
+    def _draw_row(self, row, y):
+        """Draw the direction label at the left and as many trains as fit, right-justified."""
+        self.draw.text((0, y), row.label, font=self.font, fill=WHITE)
+        label_width = self._text_width(row.label)
+
+        if not row.trains:
+            message = STATUS_TEXT.get(row.status, STATUS_TEXT[STATUS_NO_TRAINS])
+            self.draw.text((label_width + 3 * self.space_width, y), message, font=self.font, fill=WHITE)
             return
 
         # Keep at least one space between the label and the first train
         available = self.width - label_width - self.space_width
-        segments = []
+        visible = []
         total = 0
-        for route_id, minutes in trains:
-            time_str = f" {minutes}m"
-            width = (self.space_width if segments else 0) + self.bullet_width + self._text_width(time_str)
+        for train in row.trains:
+            width = self._segment_width(train, first=not visible)
             if total + width > available:
                 break
-            segments.append((route_id, time_str))
+            visible.append(train)
             total += width
 
         x = self.width - total
-        for i, (route_id, time_str) in enumerate(segments):
+        for i, train in enumerate(visible):
             if i:
                 x += self.space_width
-            self._draw_bullet(x, y, route_id)
+            color, dimmed = self._time_style(train.minutes)
+            self._draw_bullet(x, y, train.route_id, dimmed=dimmed)
+            if train.delayed:
+                self._draw_warning(x + self.circle_offset + self.circle_size - 1, y)
+                x += BADGE_EXTRA_WIDTH
             x += self.bullet_width
-            self.draw.text((x, y), time_str, font=self.font, fill=WHITE)
+            time_str = f" {train.minutes}m"
+            self.draw.text((x, y), time_str, font=self.font, fill=color)
             x += self._text_width(time_str)
 
-    def render(self, northbound, southbound):
-        """Draw both rows into the frame buffer. Each row is a list of (route_id, minutes) tuples."""
+    def render(self, north, south):
+        """Draw both rows (board.Row objects) into the frame buffer."""
         self.draw.rectangle((0, 0, self.width, self.height), fill=BLACK)
-        self._draw_row(northbound, 0, self.config.DIRECTION_NORTH_LABEL)
-        self._draw_row(southbound, self.line_height, self.config.DIRECTION_SOUTH_LABEL)
+        self._draw_row(north, 0)
+        self._draw_row(south, self.line_height)
         return self.image
 
-    def update_display(self, northbound, southbound):
-        """Render and push a frame to the matrix (or log it, in simulation mode)."""
-        self.render(northbound, southbound)
+    def set_power(self, on):
+        self.power = on
+        logger.info(f"Display {'on' if on else 'off'}")
+
+    def set_brightness(self, brightness):
+        self.brightness = max(0, min(100, int(brightness)))
+        if self.matrix is not None:
+            self.matrix.brightness = self.brightness
+        logger.info(f"Brightness set to {self.brightness}")
+
+    def _push(self):
         if self.matrix is not None:
             self.offscreen_canvas.SetImage(self.image)
             self.offscreen_canvas = self.matrix.SwapOnVSync(self.offscreen_canvas)
+
+    def update_display(self, north, south):
+        """Render and push a frame to the matrix (or log it, in simulation mode)."""
+        if self.power:
+            self.render(north, south)
+        else:
+            self.draw.rectangle((0, 0, self.width, self.height), fill=BLACK)
+        self._push()
+        if self.matrix is not None:
             return
 
-        def describe(trains):
-            return ", ".join(f"{r}={m}m" for r, m in trains) or "none"
+        def describe(row):
+            if not row.trains:
+                return STATUS_TEXT.get(row.status, row.status)
+            return ", ".join(f"{t.route_id}={t.minutes}m{'!' if t.delayed else ''}" for t in row.trains)
 
-        logger.info(
-            f"[SIM] {self.config.DIRECTION_NORTH_LABEL}: {describe(northbound)} | "
-            f"{self.config.DIRECTION_SOUTH_LABEL}: {describe(southbound)}"
-        )
+        state = f"{north.label}: {describe(north)} | {south.label}: {describe(south)}"
+        logger.info(f"[SIM] {state}" if self.power else f"[SIM] (off) {state}")
         if self.config.SIMULATE_IMAGE_PATH:
             self.image.resize((self.width * 8, self.height * 8), Image.NEAREST).save(self.config.SIMULATE_IMAGE_PATH)
 
     def cleanup(self):
         """Blank the display and release hardware resources."""
         self.draw.rectangle((0, 0, self.width, self.height), fill=BLACK)
+        self._push()
         if self.matrix is not None:
-            self.offscreen_canvas.SetImage(self.image)
-            self.matrix.SwapOnVSync(self.offscreen_canvas)
             self.matrix.Clear()
         logger.info("Display cleaned up")

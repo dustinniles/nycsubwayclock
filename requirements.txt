@@ -1,5 +1,6 @@
 # Runtime dependencies. The rgbmatrix module is built from the rpi-rgb-led-matrix submodule (see README).
 nyct-gtfs==2.1.0
+paho-mqtt==2.2.0
 pillow==11.1.0
 python-dotenv==1.0.1
 requests==2.32.3

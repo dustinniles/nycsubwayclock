@@ -3,7 +3,7 @@ from unittest.mock import patch
 
 from nyct_gtfs.compiled_gtfs import gtfs_realtime_pb2
 
-from train_times import Arrival, ArrivalFetcher, parse_feed
+from train_times import HEALTH_NO_DATA, HEALTH_OFFLINE, HEALTH_OK, Arrival, ArrivalFetcher, parse_feed
 
 NOW = 1_800_000_000.0
 
@@ -96,6 +96,24 @@ class TestArrivalFetcher(unittest.TestCase):
             self.fetcher.arrivals(now=NOW)
             self.fetcher.arrivals(now=NOW)
         self.assertEqual(fetch.call_count, 2)  # one refresh, two feeds
+
+    def test_health_and_routes_seen(self):
+        with patch.object(self.fetcher, "_fetch_one",
+                          side_effect=lambda url: [Arrival("6X", "A44N", NOW + 300)] if url == "u1" else []):
+            self.fetcher.refresh()
+        self.assertEqual(self.fetcher.health(), HEALTH_OK)
+        self.assertEqual(self.fetcher.routes_seen, {"6X"})
+
+        # The feed that serves our stop fails while the other works: the MTA's problem
+        with patch.object(self.fetcher, "_fetch_one",
+                          side_effect=lambda url: (_ for _ in ()).throw(OSError()) if url == "u1" else []):
+            self.fetcher.refresh()
+        self.assertEqual(self.fetcher.health(), HEALTH_NO_DATA)
+
+        # Everything fails: probably our network
+        with patch.object(self.fetcher, "_fetch_one", side_effect=OSError("no route to host")):
+            self.fetcher.refresh()
+        self.assertEqual(self.fetcher.health(), HEALTH_OFFLINE)
 
 
 if __name__ == "__main__":

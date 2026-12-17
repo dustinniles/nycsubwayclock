@@ -10,14 +10,17 @@ import time
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
+from board import DIRECTIONS, build_row
 from config import Config
 from display import DisplayManager
-from train_times import ArrivalFetcher
+from train_times import AlertsFetcher, ArrivalFetcher
 
 logger = logging.getLogger(__name__)
 
-# Set by the signal handlers; also used as an interruptible sleep
+# Set by the signal handlers
 shutdown = threading.Event()
+# Wakes the main loop early: on shutdown, or when Home Assistant sends a command
+wake = threading.Event()
 
 
 def setup_logging():
@@ -45,16 +48,17 @@ def setup_logging():
 def _handle_shutdown_signal(signum, frame):
     logger.info(f"Received {signal.Signals(signum).name}, shutting down...")
     shutdown.set()
+    wake.set()
 
 
-def split_by_direction(arrivals, now, limit):
-    """Split arrivals into (northbound, southbound) lists of (route_id, minutes), at most `limit` each."""
-    rows = {"N": [], "S": []}
-    for arrival in arrivals:
-        row = rows[arrival.direction]
-        if len(row) < limit:
-            row.append((arrival.route_id, arrival.minutes_away(now)))
-    return rows["N"], rows["S"]
+def apply_commands(bridge, display_manager):
+    """Apply display/brightness commands queued by the Home Assistant bridge."""
+    while not bridge.commands.empty():
+        kind, value = bridge.commands.get_nowait()
+        if kind == "display":
+            display_manager.set_power(value)
+        elif kind == "brightness":
+            display_manager.set_brightness(value)
 
 
 def main():
@@ -78,23 +82,49 @@ def main():
         stale_max=Config.STALE_CACHE_MAX_SECONDS,
         timeout=Config.HTTP_TIMEOUT_SECONDS,
     )
+    alerts_fetcher = AlertsFetcher(
+        Config.STOP_IDS, refresh_seconds=Config.ALERTS_REFRESH_SECONDS, timeout=Config.HTTP_TIMEOUT_SECONDS
+    )
+    labels = {"N": Config.DIRECTION_NORTH_LABEL, "S": Config.DIRECTION_SOUTH_LABEL}
     try:
         display_manager = DisplayManager()
     except Exception:
         logger.exception("Failed to initialize display")
         sys.exit(1)
 
+    bridge = None
+    if Config.MQTT_HOST:
+        from home_assistant import HomeAssistantBridge
+
+        bridge = HomeAssistantBridge(Config, labels)
+        bridge.on_command = wake.set
+        bridge.start()
+
     try:
         while not shutdown.is_set():
             try:
+                if bridge:
+                    apply_commands(bridge, display_manager)
+                alerts = alerts_fetcher.current()
                 now = time.time()
                 arrivals = fetcher.arrivals(now=now, max_minutes=Config.MAX_MINUTES_AWAY)
-                north, south = split_by_direction(arrivals, now, Config.MAX_TRAINS_PER_DIRECTION)
-                display_manager.update_display(north, south)
+                health = fetcher.health()
+                rows = [
+                    build_row(d, labels[d], arrivals, now, Config.MAX_TRAINS_PER_DIRECTION, alerts, health)
+                    for d in DIRECTIONS
+                ]
+                display_manager.update_display(*rows)
+                if bridge:
+                    bridge.publish_state(
+                        rows, alerts, fetcher.routes_seen, display_manager.power, display_manager.brightness
+                    )
             except Exception:
                 logger.exception("Unexpected error in main loop")
-            shutdown.wait(Config.DISPLAY_REFRESH_CYCLE)
+            wake.wait(Config.DISPLAY_REFRESH_CYCLE)
+            wake.clear()
     finally:
+        if bridge:
+            bridge.stop()
         display_manager.cleanup()
         fetcher.close()
 

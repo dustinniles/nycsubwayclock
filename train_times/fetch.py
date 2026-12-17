@@ -71,11 +71,18 @@ def parse_feed(data, stop_ids):
     return arrivals
 
 
+# Feed health, as reported by ArrivalFetcher.health()
+HEALTH_OK = "ok"
+HEALTH_NO_DATA = "no_data"  # a feed that serves the watched stops is failing; others work
+HEALTH_OFFLINE = "offline"  # every feed is failing, which points at our own connection
+
+
 class _FeedState:
     def __init__(self):
         self.arrivals = []
         self.fetched_at = None  # time.monotonic() of last success
         self.failing = False
+        self.serves_stops = False  # has this feed ever had trains at the watched stops?
 
 
 class ArrivalFetcher:
@@ -89,6 +96,7 @@ class ArrivalFetcher:
         self.feed_urls = tuple(feed_urls)
 
         self._states = {url: _FeedState() for url in self.feed_urls}
+        self.routes_seen = set()  # every route seen at the watched stops since startup
         self._last_refresh = None
         self._local = threading.local()
         self._pool = ThreadPoolExecutor(max_workers=len(self.feed_urls), thread_name_prefix="feed")
@@ -115,6 +123,9 @@ class ArrivalFetcher:
             try:
                 state.arrivals = future.result()
                 state.fetched_at = time.monotonic()
+                if state.arrivals:
+                    state.serves_stops = True
+                    self.routes_seen.update(a.route_id for a in state.arrivals)
                 if state.failing:
                     logger.info(f"Feed {name} recovered")
                 state.failing = False
@@ -145,6 +156,15 @@ class ArrivalFetcher:
             if 1 <= arrival.minutes_away(now) <= upper
         ]
         return sorted(result, key=lambda a: a.timestamp)
+
+    def health(self):
+        """Classify the current state of the feeds (see the HEALTH_* constants)."""
+        states = self._states.values()
+        if all(s.failing for s in states):
+            return HEALTH_OFFLINE
+        if any(s.failing and s.serves_stops for s in states):
+            return HEALTH_NO_DATA
+        return HEALTH_OK
 
     def close(self):
         self._pool.shutdown(wait=False, cancel_futures=True)
