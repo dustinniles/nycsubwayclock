@@ -1,4 +1,5 @@
 import unittest
+from unittest.mock import MagicMock, patch
 
 from board import STATUS_NO_SERVICE, STATUS_OFFLINE, STATUS_OK, Row, TrainView
 from config import Config
@@ -93,6 +94,39 @@ class TestDisplayManager(unittest.TestCase):
         self.dm.set_power(False)
         self.dm.update_display(row([("A", 3)]), EMPTY_S)
         self.assertEqual(colors_in(self.dm.image, (0, 0, 128, 32)), {BLACK})
+
+
+class TestMatrixOptions(unittest.TestCase):
+    """The rgbmatrix driver only exists on a Pi, so fake it and check what it's given."""
+
+    def make(self, **overrides):
+        config = type("HwConfig", (SimConfig,), {"SIMULATE_DISPLAY": False, **overrides})
+        options = MagicMock()
+        with patch("display.update.HAS_MATRIX", True), \
+                patch("display.update.RGBMatrixOptions", return_value=options, create=True), \
+                patch("display.update.RGBMatrix", create=True) as matrix:
+            dm = DisplayManager(config)
+        matrix.assert_called_once_with(options=options)
+        return dm, options
+
+    def test_options_reach_the_driver(self):
+        _, options = self.make(MATRIX_LIMIT_REFRESH_HZ=120, MATRIX_BRIGHTNESS=55, MATRIX_PWM_BITS=7)
+        self.assertEqual(options.limit_refresh_rate_hz, 120)
+        self.assertEqual(options.brightness, 55)
+        self.assertEqual(options.pwm_bits, 7)
+        self.assertEqual(options.cols, 64)
+        self.assertEqual(options.chain_length, 2)
+
+    def test_keeps_root_by_default(self):
+        _, options = self.make()
+        self.assertEqual(options.drop_privileges, 0)
+        _, options = self.make(MATRIX_DROP_PRIVILEGES=True)
+        self.assertEqual(options.drop_privileges, 1)
+
+    def test_brightness_change_applies_to_matrix(self):
+        dm, _ = self.make()
+        dm.set_brightness(30)
+        self.assertEqual(dm.matrix.brightness, 30)
 
 
 class TestWalkTime(unittest.TestCase):

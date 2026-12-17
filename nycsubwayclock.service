@@ -5,7 +5,8 @@ After=network-online.target
 
 [Service]
 Type=simple
-# rgbmatrix needs root for GPIO access; it drops privileges itself after initializing
+# rgbmatrix needs root for GPIO access. The clock stays root (MATRIX_DROP_PRIVILEGES=false)
+# so it can keep rotating its logs under the project directory.
 User=root
 WorkingDirectory=/root/nycsubwayclock
 ExecStart=/root/nycsubwayclock/venv/bin/python /root/nycsubwayclock/main.py

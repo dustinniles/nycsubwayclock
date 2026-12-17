@@ -70,6 +70,10 @@ class Config:
     MATRIX_BRIGHTNESS: int = int(os.getenv("MATRIX_BRIGHTNESS", "70"))  # 0-100; lower reduces power draw
     MATRIX_LIMIT_REFRESH_HZ: int = int(os.getenv("MATRIX_LIMIT_REFRESH_HZ", "0"))  # 0 = no limit
     MATRIX_DISABLE_HARDWARE_PULSING: bool = _bool("MATRIX_DISABLE_HARDWARE_PULSING", "false")
+    # rgbmatrix normally switches from root to the "daemon" user after starting the panel. Off by
+    # default: that user can't write the log directory (log rotation fails) or read a project kept
+    # under /root. Turn on only if the project and LOG_FILE are readable/writable by "daemon".
+    MATRIX_DROP_PRIVILEGES: bool = _bool("MATRIX_DROP_PRIVILEGES", "false")
 
     # Simulation mode (for development without LED hardware)
     SIMULATE_DISPLAY: bool = _bool("SIMULATE_DISPLAY", "false")

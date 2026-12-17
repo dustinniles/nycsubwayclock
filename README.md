@@ -201,6 +201,7 @@ All configuration is done through the `.env` file. See `.env.example` for full d
 | `MATRIX_BRIGHTNESS` | Display brightness (0-100) | 70 |
 | `MATRIX_PWM_BITS` / `MATRIX_PWM_LSB_NANOSECONDS` | PWM tuning (flicker vs. CPU) | 7 / 130 |
 | `MATRIX_LIMIT_REFRESH_HZ` | Cap the panel refresh rate (0 = no cap) | 0 |
+| `MATRIX_DROP_PRIVILEGES` | Let the LED driver switch from root to `daemon` after startup (breaks log rotation under `/root`) | false |
 | `SIMULATE_DISPLAY` | Run without hardware (true/false) | false |
 | `SIMULATE_IMAGE_PATH` | In simulation, also save each frame as a PNG here | (unset) |
 | `FONT_PATH` | Path to font file (relative paths are from the project directory) | MTA.ttf |
