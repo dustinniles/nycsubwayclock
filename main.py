@@ -13,8 +13,8 @@ from pathlib import Path
 from board import DIRECTIONS, build_row
 from config import Config
 from display import DisplayManager
-# Import everything up front: once the matrix starts, rgbmatrix drops root to the "daemon"
-# user, which can't read a project kept under /root, so a later import fails.
+# Import everything up front: with MATRIX_DROP_PRIVILEGES on, rgbmatrix drops root to the
+# "daemon" user once the matrix starts, and that user can't read a project kept under /root.
 from home_assistant import HomeAssistantBridge
 from train_times import AlertsFetcher, ArrivalFetcher
 

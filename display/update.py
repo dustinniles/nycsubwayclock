@@ -131,6 +131,7 @@ class DisplayManager:
             options.brightness = self.config.MATRIX_BRIGHTNESS
             options.limit_refresh_rate_hz = self.config.MATRIX_LIMIT_REFRESH_HZ
             options.disable_hardware_pulsing = self.config.MATRIX_DISABLE_HARDWARE_PULSING
+            options.drop_privileges = 1 if self.config.MATRIX_DROP_PRIVILEGES else 0
 
             self.matrix = RGBMatrix(options=options)
             self.offscreen_canvas = self.matrix.CreateFrameCanvas()
