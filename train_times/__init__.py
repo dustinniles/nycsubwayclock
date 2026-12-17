@@ -1,4 +1,4 @@
 """Train times fetching module."""
-from .fetch import fetch_train_times
+from .fetch import FEED_URLS, Arrival, ArrivalFetcher, parse_feed
 
-__all__ = ["fetch_train_times"]
+__all__ = ["FEED_URLS", "Arrival", "ArrivalFetcher", "parse_feed"]

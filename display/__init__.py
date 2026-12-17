@@ -1,4 +1,4 @@
 """Display module for LED matrix."""
-from .update import DisplayManager, route_color_rgb, ROUTE_COLORS
+from .update import ROUTE_COLORS, DisplayManager, route_color_rgb, route_style
 
-__all__ = ["DisplayManager", "route_color_rgb", "ROUTE_COLORS"]
+__all__ = ["DisplayManager", "ROUTE_COLORS", "route_color_rgb", "route_style"]

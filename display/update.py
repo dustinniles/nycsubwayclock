@@ -1,83 +1,93 @@
 import logging
-from utils.helpers import hex_to_rgb
+
 from PIL import Image, ImageDraw, ImageFont
+
 from config import Config
 
 logger = logging.getLogger(__name__)
 
-# Try to import rgbmatrix; allow simulation mode on non-Pi machines
+# rgbmatrix is only available on a Pi; fall back to simulation elsewhere
 try:
     from rgbmatrix import RGBMatrix, RGBMatrixOptions
     HAS_MATRIX = True
 except ImportError:
     HAS_MATRIX = False
-    logger.warning("rgbmatrix not available - running in simulation mode")
 
 
-# Official MTA route colors (hex)
+# Route colors and text colors from the MTA's GTFS static routes.txt
 ROUTE_COLORS = {
-    "A": "#003986", "C": "#003986", "E": "#003986",                          # Blue
-    "B": "#FF6319", "D": "#FF6319", "F": "#FF6319", "M": "#FF6319",          # Orange
-    "1": "#EE352E", "2": "#EE352E", "3": "#EE352E",                          # Red
-    "4": "#00933C", "5": "#00933C", "6": "#00933C",                           # Green
-    "7": "#B933AD",                                                            # Purple
-    "N": "#FCCC0A", "Q": "#FCCC0A", "R": "#FCCC0A", "W": "#FCCC0A",          # Yellow
-    "L": "#A7A9AC",                                                            # Gray
-    "G": "#6CBE45",                                                            # Light green
-    "J": "#996633", "Z": "#996633",                                            # Brown
-    "S": "#808183", "GS": "#808183", "FS": "#808183", "SR": "#808183",        # Shuttles
-    "SI": "#003986",                                                           # Staten Island Railway
+    "A": "#0062CF", "C": "#0062CF", "E": "#0062CF",                          # 8 Av (blue)
+    "B": "#EB6800", "D": "#EB6800", "F": "#EB6800", "M": "#EB6800",          # 6 Av (orange)
+    "G": "#799534",                                                            # Crosstown (lime)
+    "J": "#8E5C33", "Z": "#8E5C33",                                            # Nassau (brown)
+    "L": "#7C858C",                                                            # 14 St-Canarsie (gray)
+    "N": "#F6BC26", "Q": "#F6BC26", "R": "#F6BC26", "W": "#F6BC26",          # Broadway (yellow)
+    "S": "#7C858C",                                                            # Shuttles (gray)
+    "1": "#D82233", "2": "#D82233", "3": "#D82233",                          # 7 Av (red)
+    "4": "#009952", "5": "#009952", "6": "#009952",                          # Lexington Av (green)
+    "7": "#9A38A1",                                                            # Flushing (purple)
+    "SI": "#08179C",                                                           # Staten Island Railway
 }
+DARK_TEXT_ROUTES = {"N", "Q", "R", "W"}
+SHUTTLE_ROUTES = {"GS", "FS", "H", "S"}  # 42 St, Franklin Av, and Rockaway Park shuttles
+DEFAULT_COLOR = "#7C858C"
+
+WHITE = (255, 255, 255)
+BLACK = (0, 0, 0)
+
+
+def hex_to_rgb(hex_color):
+    hex_color = hex_color.lstrip("#")
+    return tuple(int(hex_color[i:i + 2], 16) for i in (0, 2, 4))
+
+
+def route_style(route_id):
+    """
+    Return (letter, fill_rgb, text_rgb, is_express) for a GTFS route ID.
+
+    Express variants (6X, 7X, FX) use their base route's color and a diamond bullet;
+    all shuttles are shown as a gray "S", as on MTA signage.
+    """
+    is_express = len(route_id) > 1 and route_id.endswith("X")
+    base = route_id[:-1] if is_express else route_id
+    if base in SHUTTLE_ROUTES:
+        base = "S"
+    fill = hex_to_rgb(ROUTE_COLORS.get(base, DEFAULT_COLOR))
+    text = BLACK if base in DARK_TEXT_ROUTES else WHITE
+    return base[0], fill, text, is_express
 
 
 def route_color_rgb(route_id):
-    """Return the official MTA color for a route as an RGB tuple."""
-    return hex_to_rgb(ROUTE_COLORS.get(route_id, "#003986"))
+    """Return the MTA color for a route as an RGB tuple."""
+    return route_style(route_id)[1]
 
 
 class DisplayManager:
-    """
-    Manages the LED matrix display for subway arrival times.
-    Encapsulates all display state and configuration.
-    """
+    """Renders two rows of arrivals (one per direction) to the LED matrix, or to a log/PNG in simulation."""
 
     def __init__(self, config=None):
-        """
-        Initialize the DisplayManager with configuration.
-
-        Args:
-            config: Config object (defaults to global Config if not provided)
-        """
         self.config = config or Config
 
-        # Font setup
         self.font = ImageFont.truetype(self.config.FONT_PATH, self.config.FONT_SIZE)
-        # Smaller font for route bullet glyphs — sized to fit inside the circle with 1px padding
-        bullet_font_size = int(self.config.FONT_SIZE * 0.7)
-        self.bullet_font = ImageFont.truetype(self.config.FONT_PATH, bullet_font_size)
+        # Smaller font for route letters, sized to fit inside the bullet
+        self.bullet_font = ImageFont.truetype(self.config.FONT_PATH, int(self.config.FONT_SIZE * 0.7))
 
-        # Matrix dimensions
-        self.matrix_width = self.config.MATRIX_COLS * self.config.MATRIX_CHAIN_LENGTH
-        self.matrix_height = self.config.MATRIX_ROWS
+        self.width = self.config.MATRIX_COLS * self.config.MATRIX_CHAIN_LENGTH
+        self.height = self.config.MATRIX_ROWS
 
-        # Display layout (derived from font size, no magic numbers)
+        # Layout derived from the font size
         self.line_height = self.config.FONT_SIZE
-        self.line1_y = 0
-        self.line2_y = self.line_height
         self.circle_size = int(self.config.FONT_SIZE * 0.625)
-        self.circle_offset_x = max(1, self.config.FONT_SIZE // 16)
-        self.circle_offset_y = max(1, self.config.FONT_SIZE // 16)
+        self.circle_offset = max(1, self.config.FONT_SIZE // 16)
+        self.bullet_width = self.circle_size + self.circle_offset + 1
+        self.space_width = self._text_width(" ")
 
-        # Image and draw objects
-        self.image = Image.new("RGB", (self.matrix_width, self.matrix_height), color=(0, 0, 0))
+        self.image = Image.new("RGB", (self.width, self.height))
         self.draw = ImageDraw.Draw(self.image)
 
-        # Display colors
-        self.white_color = (255, 255, 255)
-
-        # Matrix setup (or simulation mode)
-        self.simulate = getattr(self.config, "SIMULATE_DISPLAY", False)
-        if HAS_MATRIX and not self.simulate:
+        self.matrix = None
+        self.offscreen_canvas = None
+        if HAS_MATRIX and not self.config.SIMULATE_DISPLAY:
             options = RGBMatrixOptions()
             options.rows = self.config.MATRIX_ROWS
             options.cols = self.config.MATRIX_COLS
@@ -89,145 +99,106 @@ class DisplayManager:
             options.pwm_lsb_nanoseconds = self.config.MATRIX_PWM_LSB_NANOSECONDS
             options.pwm_bits = self.config.MATRIX_PWM_BITS
             options.brightness = self.config.MATRIX_BRIGHTNESS
+            options.limit_refresh_rate_hz = self.config.MATRIX_LIMIT_REFRESH_HZ
+            options.disable_hardware_pulsing = self.config.MATRIX_DISABLE_HARDWARE_PULSING
 
             self.matrix = RGBMatrix(options=options)
             self.offscreen_canvas = self.matrix.CreateFrameCanvas()
         else:
-            self.matrix = None
-            self.offscreen_canvas = None
-            if self.simulate:
-                logger.info("Running in simulation mode (SIMULATE_DISPLAY=true)")
-            else:
-                logger.info("Running in simulation mode (rgbmatrix not available)")
+            reason = "SIMULATE_DISPLAY=true" if self.config.SIMULATE_DISPLAY else "rgbmatrix not available"
+            logger.info(f"Running in simulation mode ({reason})")
 
-        # Pre-compute character widths for the fixed font
-        self._char_widths = {}
-        for char in " 0123456789mABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz":
-            bbox = self.draw.textbbox((0, 0), char, font=self.font)
-            self._char_widths[char] = bbox[2] - bbox[0]
-
-        logger.info(f"DisplayManager initialized: {self.matrix_width}x{self.matrix_height}")
+        logger.info(f"DisplayManager initialized: {self.width}x{self.height}")
 
     def _text_width(self, text):
-        """Calculate text width using cached character widths."""
-        width = 0
-        for char in text:
-            if char in self._char_widths:
-                width += self._char_widths[char]
-            else:
-                bbox = self.draw.textbbox((0, 0), char, font=self.font)
-                self._char_widths[char] = bbox[2] - bbox[0]
-                width += self._char_widths[char]
-        return width
-
-    def _bullet_width(self):
-        """Width of a single route bullet (circle + padding)."""
-        return self.circle_size + self.circle_offset_x + 1
+        return int(self.font.getlength(text))
 
     def _draw_bullet(self, x, y, route_id):
-        """
-        Draw a route bullet: colored circle with white route letter centered inside.
-        Works for all NYC subway routes.
-        """
-        color = route_color_rgb(route_id)
+        """Draw a route bullet: a circle (or diamond for express) in the route color with its letter centered."""
+        letter, fill, text_color, is_express = route_style(route_id)
 
-        # Draw filled circle in the route's official color
-        self.draw.ellipse(
-            (x + self.circle_offset_x, y + self.circle_offset_y,
-             x + self.circle_offset_x + self.circle_size,
-             y + self.circle_offset_y + self.circle_size),
-            fill=color,
+        left = x + self.circle_offset
+        top = y + self.circle_offset
+        right = left + self.circle_size
+        bottom = top + self.circle_size
+        if is_express:
+            # A diamond needs a little more room than a circle to fit the same letter
+            cx, cy = (left + right) / 2, (top + bottom) / 2
+            r = self.circle_size / 2 + 1
+            self.draw.polygon([(cx, cy - r), (cx + r, cy), (cx, cy + r), (cx - r, cy)], fill=fill)
+        else:
+            self.draw.ellipse((left, top, right, bottom), fill=fill)
+
+        center_x = left + self.circle_size // 2
+        center_y = top + self.circle_size // 2
+        bbox = self.draw.textbbox((0, 0), letter, font=self.bullet_font)
+        self.draw.text(
+            (center_x - (bbox[0] + bbox[2]) // 2, center_y - (bbox[1] + bbox[3]) // 2),
+            letter,
+            font=self.bullet_font,
+            fill=text_color,
         )
 
-        # Draw route letter centered in white on top of the circle
-        letter = route_id[0]  # Use first character for multi-char routes (SI, GS)
-        circle_center_x = x + self.circle_offset_x + self.circle_size // 2
-        circle_center_y = y + self.circle_offset_y + self.circle_size // 2
-        letter_bbox = self.draw.textbbox((0, 0), letter, font=self.bullet_font)
-        letter_x = circle_center_x - (letter_bbox[0] + letter_bbox[2]) // 2
-        letter_y = circle_center_y - (letter_bbox[1] + letter_bbox[3]) // 2
-        self.draw.text((letter_x, letter_y), letter, font=self.bullet_font, fill=self.white_color)
-
-    def _measure_train_segment(self, train, is_first):
-        """Measure the pixel width of a single train entry (bullet + time)."""
-        time_str = f" {train['minutes']}m"
-        bullet_w = self._bullet_width()
-        time_w = self._text_width(time_str)
-        separator_w = 0 if is_first else self._text_width(" ")
-        return separator_w + bullet_w + time_w
-
-    def _draw_train_line(self, trains, y, direction_label):
-        """
-        Draw a complete line: direction label on the left, train bullets+times on the right.
-        Each bullet is drawn in its route's official MTA color.
-        """
-        # Draw direction label on the left
-        self.draw.text((0, y), direction_label, font=self.font, fill=self.white_color)
+    def _draw_row(self, trains, y, label):
+        """Draw the direction label at the left and as many (bullet + time) entries as fit, right-justified."""
+        self.draw.text((0, y), label, font=self.font, fill=WHITE)
+        label_width = self._text_width(label)
 
         if not trains:
-            no_trains_text = f"{direction_label}   No trains"
-            self.draw.text((0, y), no_trains_text, font=self.font, fill=self.white_color)
+            self.draw.text((label_width + 3 * self.space_width, y), "No trains", font=self.font, fill=WHITE)
             return
 
-        # Determine which trains fit in the available width
-        visible_trains = []
-        total_width = 0
-        for i, train in enumerate(trains):
-            seg_width = self._measure_train_segment(train, i == 0)
-            if total_width + seg_width <= self.matrix_width:
-                visible_trains.append(train)
-                total_width += seg_width
-            else:
+        # Keep at least one space between the label and the first train
+        available = self.width - label_width - self.space_width
+        segments = []
+        total = 0
+        for route_id, minutes in trains:
+            time_str = f" {minutes}m"
+            width = (self.space_width if segments else 0) + self.bullet_width + self._text_width(time_str)
+            if total + width > available:
                 break
+            segments.append((route_id, time_str))
+            total += width
 
-        # Draw trains right-justified
-        x = self.matrix_width - total_width
-        for i, train in enumerate(visible_trains):
-            if i > 0:
-                space_w = self._text_width(" ")
-                x += space_w
-
-            # Draw bullet
-            self._draw_bullet(x, y, train['route_id'])
-            x += self._bullet_width()
-
-            # Draw time
-            time_str = f" {train['minutes']}m"
-            self.draw.text((x, y), time_str, font=self.font, fill=self.white_color)
+        x = self.width - total
+        for i, (route_id, time_str) in enumerate(segments):
+            if i:
+                x += self.space_width
+            self._draw_bullet(x, y, route_id)
+            x += self.bullet_width
+            self.draw.text((x, y), time_str, font=self.font, fill=WHITE)
             x += self._text_width(time_str)
 
-    def update_display(self, northbound_trains, southbound_trains):
-        """
-        Update the LED matrix display with train arrival information by direction.
+    def render(self, northbound, southbound):
+        """Draw both rows into the frame buffer. Each row is a list of (route_id, minutes) tuples."""
+        self.draw.rectangle((0, 0, self.width, self.height), fill=BLACK)
+        self._draw_row(northbound, 0, self.config.DIRECTION_NORTH_LABEL)
+        self._draw_row(southbound, self.line_height, self.config.DIRECTION_SOUTH_LABEL)
+        return self.image
 
-        Args:
-            northbound_trains: List of train dicts for northbound direction
-            southbound_trains: List of train dicts for southbound direction
-        """
-        logger.debug(f"Displaying: N={northbound_trains}, S={southbound_trains}")
-
-        # Clear the display
-        self.draw.rectangle((0, 0, self.matrix_width, self.matrix_height), fill=(0, 0, 0))
-
-        # Draw northbound trains on line 1
-        self._draw_train_line(northbound_trains, self.line1_y, self.config.DIRECTION_NORTH_LABEL)
-
-        # Draw southbound trains on line 2
-        self._draw_train_line(southbound_trains, self.line2_y, self.config.DIRECTION_SOUTH_LABEL)
-
-        # Render to hardware or log in simulation mode
+    def update_display(self, northbound, southbound):
+        """Render and push a frame to the matrix (or log it, in simulation mode)."""
+        self.render(northbound, southbound)
         if self.matrix is not None:
             self.offscreen_canvas.SetImage(self.image)
             self.offscreen_canvas = self.matrix.SwapOnVSync(self.offscreen_canvas)
-        else:
-            n_desc = ", ".join(f"{t['route_id']}={t['minutes']}m" for t in northbound_trains) or "none"
-            s_desc = ", ".join(f"{t['route_id']}={t['minutes']}m" for t in southbound_trains) or "none"
-            logger.info(f"[SIM] {self.config.DIRECTION_NORTH_LABEL}: {n_desc} | {self.config.DIRECTION_SOUTH_LABEL}: {s_desc}")
+            return
+
+        def describe(trains):
+            return ", ".join(f"{r}={m}m" for r, m in trains) or "none"
+
+        logger.info(
+            f"[SIM] {self.config.DIRECTION_NORTH_LABEL}: {describe(northbound)} | "
+            f"{self.config.DIRECTION_SOUTH_LABEL}: {describe(southbound)}"
+        )
+        if self.config.SIMULATE_IMAGE_PATH:
+            self.image.resize((self.width * 8, self.height * 8), Image.NEAREST).save(self.config.SIMULATE_IMAGE_PATH)
 
     def cleanup(self):
-        """Clear the display and release hardware resources."""
-        self.draw.rectangle((0, 0, self.matrix_width, self.matrix_height), fill=(0, 0, 0))
+        """Blank the display and release hardware resources."""
+        self.draw.rectangle((0, 0, self.width, self.height), fill=BLACK)
         if self.matrix is not None:
             self.offscreen_canvas.SetImage(self.image)
             self.matrix.SwapOnVSync(self.offscreen_canvas)
+            self.matrix.Clear()
         logger.info("Display cleaned up")
