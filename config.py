@@ -1,137 +1,141 @@
 """
 Configuration management for NYC Subway Clock.
-Loads settings from environment variables with sensible defaults.
+Loads settings from environment variables (and an optional .env file) with sensible defaults.
 """
 import os
 from pathlib import Path
+
 from dotenv import load_dotenv
 
-# Load environment variables from .env file
-load_dotenv()
+_ROOT = Path(__file__).parent
 
-# Valid Python logging levels
+# Load environment variables from the project's .env file, regardless of the working directory
+load_dotenv(_ROOT / ".env")
+
 VALID_LOG_LEVELS = {"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"}
+
+
+def _bool(name, default):
+    return os.getenv(name, default).strip().lower() in ("1", "true", "yes", "on")
+
+
+def _path(name, default):
+    """Resolve a path setting; relative paths are taken relative to the project directory."""
+    path = Path(os.getenv(name, default)).expanduser()
+    return str(path if path.is_absolute() else _ROOT / path)
 
 
 class Config:
     """Centralized configuration for the subway clock application."""
 
-    # Timezone
-    TIMEZONE: str = os.getenv("TIMEZONE", "America/New_York")
-
-    # Subway configuration — configure the station stop IDs to watch.
-    # All MTA GTFS-RT feeds are queried automatically, so any train
-    # stopping at these stops (including rerouted trains) will appear.
-    STOP_IDS: list = os.getenv("STOP_IDS", "A44N,A44S").split(",")
+    # Stations to watch. All MTA GTFS-RT feeds are queried, so any train stopping
+    # at these stops (including rerouted trains) will appear.
+    STOP_IDS: list = [s.strip().upper() for s in os.getenv("STOP_IDS", "A44N,A44S").split(",") if s.strip()]
     MAX_MINUTES_AWAY: int = int(os.getenv("MAX_MINUTES_AWAY", "30"))
     MAX_TRAINS_PER_DIRECTION: int = int(os.getenv("MAX_TRAINS_PER_DIRECTION", "3"))
 
-    # Direction labels (2-letter borough abbreviations: Ma=Manhattan, Bk=Brooklyn, Qn=Queens, Bx=Bronx, Si=Staten Island)
-    # Note: Use lowercase for second letter as custom MTA font may not support all uppercase letters
+    # Direction labels (2-letter borough abbreviations: Ma=Manhattan, Bk=Brooklyn, Qn=Queens, Bx=Bronx)
+    # Use lowercase for the second letter; the MTA font does not include every uppercase glyph.
     DIRECTION_NORTH_LABEL: str = os.getenv("DIRECTION_NORTH_LABEL", "Ma")
     DIRECTION_SOUTH_LABEL: str = os.getenv("DIRECTION_SOUTH_LABEL", "Bk")
 
-    # Display timing (in seconds)
-    DISPLAY_REFRESH_CYCLE: int = int(os.getenv("DISPLAY_REFRESH_CYCLE", "5"))
+    # Minutes it takes to walk to the platform. Countdowns at the walk time turn green ("leave now"),
+    # one minute less turns red ("run"), and trains you can't make are dimmed. 0 disables.
+    WALK_MINUTES: int = int(os.getenv("WALK_MINUTES", "0"))
 
-    # Cache configuration
+    # Timing (seconds)
+    DISPLAY_REFRESH_CYCLE: int = int(os.getenv("DISPLAY_REFRESH_CYCLE", "5"))
     CACHE_TTL_SECONDS: int = int(os.getenv("CACHE_TTL_SECONDS", "15"))
     STALE_CACHE_MAX_SECONDS: int = int(os.getenv("STALE_CACHE_MAX_SECONDS", "300"))
+    HTTP_TIMEOUT_SECONDS: int = int(os.getenv("HTTP_TIMEOUT_SECONDS", "10"))
+    ALERTS_REFRESH_SECONDS: int = int(os.getenv("ALERTS_REFRESH_SECONDS", "60"))
+
+    # Home Assistant via MQTT (disabled unless MQTT_HOST is set)
+    MQTT_HOST: str = os.getenv("MQTT_HOST", "").strip()
+    MQTT_PORT: int = int(os.getenv("MQTT_PORT", "1883"))
+    MQTT_USERNAME: str = os.getenv("MQTT_USERNAME", "")
+    MQTT_PASSWORD: str = os.getenv("MQTT_PASSWORD", "")
+    MQTT_DISCOVERY_PREFIX: str = os.getenv("MQTT_DISCOVERY_PREFIX", "homeassistant")
+    MQTT_BASE_TOPIC: str = os.getenv("MQTT_BASE_TOPIC", "subwayclock")
 
     # Matrix hardware configuration
     MATRIX_ROWS: int = int(os.getenv("MATRIX_ROWS", "32"))
     MATRIX_COLS: int = int(os.getenv("MATRIX_COLS", "64"))
     MATRIX_CHAIN_LENGTH: int = int(os.getenv("MATRIX_CHAIN_LENGTH", "2"))
-    MATRIX_GPIO_SLOWDOWN: int = int(os.getenv("MATRIX_GPIO_SLOWDOWN", "4"))  # Pi 4 requires 4
-    MATRIX_PWM_LSB_NANOSECONDS: int = int(os.getenv("MATRIX_PWM_LSB_NANOSECONDS", "50"))
-    MATRIX_PWM_BITS: int = int(os.getenv("MATRIX_PWM_BITS", "5"))
+    MATRIX_GPIO_SLOWDOWN: int = int(os.getenv("MATRIX_GPIO_SLOWDOWN", "4"))  # Pi 4 needs 4
+    MATRIX_PWM_LSB_NANOSECONDS: int = int(os.getenv("MATRIX_PWM_LSB_NANOSECONDS", "130"))
+    MATRIX_PWM_BITS: int = int(os.getenv("MATRIX_PWM_BITS", "7"))
     MATRIX_HARDWARE_MAPPING: str = os.getenv("MATRIX_HARDWARE_MAPPING", "adafruit-hat")
-    MATRIX_SHOW_REFRESH_RATE: bool = os.getenv("MATRIX_SHOW_REFRESH_RATE", "true").lower() == "true"
-    MATRIX_BRIGHTNESS: int = int(os.getenv("MATRIX_BRIGHTNESS", "50"))  # 0-100, lower values reduce power draw
-    MATRIX_LIMIT_REFRESH_HZ: int = int(os.getenv("MATRIX_LIMIT_REFRESH_HZ", "100"))  # Limit refresh rate to reduce CPU and improve stability
-    MATRIX_DISABLE_HARDWARE_PULSING: bool = os.getenv("MATRIX_DISABLE_HARDWARE_PULSING", "false").lower() == "true"
+    MATRIX_SHOW_REFRESH_RATE: bool = _bool("MATRIX_SHOW_REFRESH_RATE", "false")
+    MATRIX_BRIGHTNESS: int = int(os.getenv("MATRIX_BRIGHTNESS", "70"))  # 0-100; lower reduces power draw
+    MATRIX_LIMIT_REFRESH_HZ: int = int(os.getenv("MATRIX_LIMIT_REFRESH_HZ", "0"))  # 0 = no limit
+    MATRIX_DISABLE_HARDWARE_PULSING: bool = _bool("MATRIX_DISABLE_HARDWARE_PULSING", "false")
 
     # Simulation mode (for development without LED hardware)
-    SIMULATE_DISPLAY: bool = os.getenv("SIMULATE_DISPLAY", "false").lower() == "true"
+    SIMULATE_DISPLAY: bool = _bool("SIMULATE_DISPLAY", "false")
+    # In simulation mode, also write each frame to this PNG (scaled up) if set
+    SIMULATE_IMAGE_PATH: str = os.getenv("SIMULATE_IMAGE_PATH", "")
 
     # Font configuration
-    FONT_PATH: str = os.getenv("FONT_PATH", str(Path(__file__).parent / "MTA.ttf"))
+    FONT_PATH: str = _path("FONT_PATH", "MTA.ttf")
     FONT_SIZE: int = int(os.getenv("FONT_SIZE", "16"))
 
     # Logging configuration
-    LOG_LEVEL: str = os.getenv("LOG_LEVEL", "INFO")
-    LOG_FILE: str = os.getenv("LOG_FILE", str(Path(__file__).parent / "logs" / "subway_clock.log"))
-    LOG_MAX_BYTES: int = int(os.getenv("LOG_MAX_BYTES", str(10 * 1024 * 1024)))  # 10MB default
-    LOG_BACKUP_COUNT: int = int(os.getenv("LOG_BACKUP_COUNT", "5"))  # Keep 5 old logs
-
-    # GTFS static files (configurable for alternate installations)
-    TRIPS_FILE: str = os.getenv("TRIPS_FILE", str(Path(__file__).parent / "nyct-gtfs" / "nyct_gtfs" / "gtfs_static" / "trips.txt"))
-    STOPS_FILE: str = os.getenv("STOPS_FILE", str(Path(__file__).parent / "nyct-gtfs" / "nyct_gtfs" / "gtfs_static" / "stops.txt"))
+    LOG_LEVEL: str = os.getenv("LOG_LEVEL", "INFO").upper()
+    LOG_FILE: str = _path("LOG_FILE", "logs/subway_clock.log")
+    LOG_MAX_BYTES: int = int(os.getenv("LOG_MAX_BYTES", str(10 * 1024 * 1024)))
+    LOG_BACKUP_COUNT: int = int(os.getenv("LOG_BACKUP_COUNT", "5"))
 
     @classmethod
     def validate(cls):
-        """Validate configuration settings. Raises ValueError with all errors found."""
+        """Validate configuration settings. Raises ValueError listing every problem found."""
         errors = []
 
-        # File existence checks
         if not os.path.exists(cls.FONT_PATH):
             errors.append(f"Font file not found: {cls.FONT_PATH}")
 
-        if not os.path.exists(cls.TRIPS_FILE):
-            errors.append(f"Trips file not found: {cls.TRIPS_FILE}")
-
-        if not os.path.exists(cls.STOPS_FILE):
-            errors.append(f"Stops file not found: {cls.STOPS_FILE}")
-
-        # Stop ID validation
+        if not cls.STOP_IDS:
+            errors.append("STOP_IDS is empty")
         for stop_id in cls.STOP_IDS:
-            stop_id = stop_id.strip()
-            if not stop_id or len(stop_id) < 2:
-                errors.append(f"Invalid STOP_ID: '{stop_id}'. Must be at least 2 characters.")
+            if len(stop_id) < 2 or stop_id[-1] not in "NS":
+                errors.append(
+                    f"Invalid STOP_ID '{stop_id}': must be a platform ID ending in N or S (e.g. A44N)"
+                )
 
-        # Numeric range validation
-        if not (0 <= cls.MATRIX_BRIGHTNESS <= 100):
-            errors.append(f"MATRIX_BRIGHTNESS must be 0-100, got {cls.MATRIX_BRIGHTNESS}")
+        ranges = {
+            "MATRIX_BRIGHTNESS": (0, 100),
+            "FONT_SIZE": (1, 64),
+            "MATRIX_ROWS": (1, 128),
+            "MATRIX_COLS": (1, 128),
+            "MATRIX_CHAIN_LENGTH": (1, 16),
+            "MAX_MINUTES_AWAY": (1, 120),
+            "MAX_TRAINS_PER_DIRECTION": (1, 10),
+            "WALK_MINUTES": (0, 60),
+            "MQTT_PORT": (1, 65535),
+        }
+        for name, (lo, hi) in ranges.items():
+            value = getattr(cls, name)
+            if not lo <= value <= hi:
+                errors.append(f"{name} must be {lo}-{hi}, got {value}")
 
-        if not (1 <= cls.FONT_SIZE <= 64):
-            errors.append(f"FONT_SIZE must be 1-64, got {cls.FONT_SIZE}")
+        minimums = {
+            "DISPLAY_REFRESH_CYCLE": 1,
+            "CACHE_TTL_SECONDS": 0,
+            "STALE_CACHE_MAX_SECONDS": 0,
+            "HTTP_TIMEOUT_SECONDS": 1,
+            "ALERTS_REFRESH_SECONDS": 10,
+            "MATRIX_LIMIT_REFRESH_HZ": 0,
+        }
+        for name, lo in minimums.items():
+            value = getattr(cls, name)
+            if value < lo:
+                errors.append(f"{name} must be >= {lo}, got {value}")
 
-        if not (1 <= cls.MATRIX_ROWS <= 128):
-            errors.append(f"MATRIX_ROWS must be 1-128, got {cls.MATRIX_ROWS}")
-
-        if not (1 <= cls.MATRIX_COLS <= 128):
-            errors.append(f"MATRIX_COLS must be 1-128, got {cls.MATRIX_COLS}")
-
-        if not (1 <= cls.MATRIX_CHAIN_LENGTH <= 16):
-            errors.append(f"MATRIX_CHAIN_LENGTH must be 1-16, got {cls.MATRIX_CHAIN_LENGTH}")
-
-        if cls.DISPLAY_REFRESH_CYCLE < 1:
-            errors.append(f"DISPLAY_REFRESH_CYCLE must be >= 1, got {cls.DISPLAY_REFRESH_CYCLE}")
-
-        if not (1 <= cls.MAX_MINUTES_AWAY <= 120):
-            errors.append(f"MAX_MINUTES_AWAY must be 1-120, got {cls.MAX_MINUTES_AWAY}")
-
-        if not (1 <= cls.MAX_TRAINS_PER_DIRECTION <= 10):
-            errors.append(f"MAX_TRAINS_PER_DIRECTION must be 1-10, got {cls.MAX_TRAINS_PER_DIRECTION}")
-
-        if cls.CACHE_TTL_SECONDS < 0:
-            errors.append(f"CACHE_TTL_SECONDS must be >= 0, got {cls.CACHE_TTL_SECONDS}")
-
-        if cls.STALE_CACHE_MAX_SECONDS < 0:
-            errors.append(f"STALE_CACHE_MAX_SECONDS must be >= 0, got {cls.STALE_CACHE_MAX_SECONDS}")
-
-        # Log level validation
-        if cls.LOG_LEVEL.upper() not in VALID_LOG_LEVELS:
+        if cls.LOG_LEVEL not in VALID_LOG_LEVELS:
             errors.append(
                 f"LOG_LEVEL '{cls.LOG_LEVEL}' is not valid. "
                 f"Valid levels: {', '.join(sorted(VALID_LOG_LEVELS))}"
             )
 
-        # Ensure logs directory exists
-        log_dir = Path(cls.LOG_FILE).parent
-        log_dir.mkdir(parents=True, exist_ok=True)
-
         if errors:
             raise ValueError("Configuration errors:\n" + "\n".join(f"  - {e}" for e in errors))
-
-        return True

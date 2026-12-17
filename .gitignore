@@ -1,18 +1,13 @@
-scheduler.log
-
 # Environment config (copy .env.example to .env and customize)
 .env
 
 # Python cache
 __pycache__/
 *.py[cod]
-*$py.class
-*.so
 
 # Virtual environment
 venv/
-env/
-ENV/
+.venv/
 
 # Logs
 logs/

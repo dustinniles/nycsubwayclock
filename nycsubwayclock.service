@@ -1,13 +1,16 @@
 [Unit]
-Description=NYC Subway Clock Service
-After=network.target
+Description=NYC Subway Clock
+Wants=network-online.target
+After=network-online.target
 
 [Service]
 Type=simple
+# rgbmatrix needs root for GPIO access; it drops privileges itself after initializing
 User=root
 WorkingDirectory=/root/nycsubwayclock
 ExecStart=/root/nycsubwayclock/venv/bin/python /root/nycsubwayclock/main.py
-Restart=on-failure
+Restart=always
+RestartSec=10
 TimeoutStopSec=10
 KillMode=mixed
 

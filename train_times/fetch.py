@@ -1,128 +1,170 @@
-import io
+"""
+Real-time arrival data from the MTA's GTFS-RT subway feeds.
+
+Every feed is queried (concurrently) and filtered to the configured platforms, so
+rerouted trains (e.g. F trains running on the C line) show up without any route
+configuration. Each feed is cached independently: if one feed fails, its last good
+data keeps being served until it is older than STALE_CACHE_MAX_SECONDS, while the
+other feeds stay fresh.
+
+Arrivals are stored as absolute timestamps, so minutes-away are computed at render
+time and keep counting down correctly even while data is being served from cache.
+"""
 import logging
+import threading
 import time
-from nyct_gtfs import NYCTFeed
-from nyct_gtfs.feed import NYCTFeed as _NYCTFeed
-from datetime import datetime
-from config import Config
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+
+import requests
+from nyct_gtfs.compiled_gtfs import gtfs_realtime_pb2
 
 logger = logging.getLogger(__name__)
 
-# All unique MTA GTFS-RT feed URLs (covers every subway line)
-_ALL_FEED_URLS = list(set(_NYCTFeed._train_to_url.values()))
+_BASE_URL = "https://api-endpoint.mta.info/Dataservice/mtagtfsfeeds/nyct%2F"
 
-# Simple time-based cache to avoid hitting MTA API every display cycle
-_cache = {"data": [], "timestamp": 0}
+# One feed per line group; together they cover every subway route.
+FEED_URLS = tuple(
+    _BASE_URL + name
+    for name in ("gtfs", "gtfs-ace", "gtfs-bdfm", "gtfs-g", "gtfs-jz", "gtfs-nqrw", "gtfs-l", "gtfs-si")
+)
 
-# Stale cache: kept longer than _cache so we can serve old data during API outages
-_stale_cache = {"data": [], "timestamp": 0}
+
+@dataclass(frozen=True)
+class Arrival:
+    """A predicted arrival of one train at one of the watched platforms."""
+
+    route_id: str
+    stop_id: str
+    timestamp: float  # Unix epoch seconds
+
+    @property
+    def direction(self):
+        """'N' or 'S', taken from the platform's stop ID suffix."""
+        return self.stop_id[-1]
+
+    def minutes_away(self, now):
+        return int((self.timestamp - now) // 60)
 
 
-def fetch_train_times(trips_content, stops_content, nyc_tz, config=None, max_retries=3):
-    """
-    Fetches train arrival times from all MTA GTFS-RT feeds for the configured stops.
+def parse_feed(data, stop_ids):
+    """Extract arrivals at the given platforms from a serialized GTFS-RT FeedMessage."""
+    message = gtfs_realtime_pb2.FeedMessage()
+    message.ParseFromString(data)
 
-    Queries every feed and filters to trains stopping at the configured stop IDs.
-    This automatically captures rerouted trains (e.g., F trains on C line tracks)
-    without any manual route configuration.
+    arrivals = []
+    for entity in message.entity:
+        if not entity.HasField("trip_update"):
+            continue
+        trip_update = entity.trip_update
+        for update in trip_update.stop_time_update:
+            if update.stop_id not in stop_ids:
+                continue
+            # Origin terminals only carry a departure time
+            if update.HasField("arrival") and update.arrival.time:
+                timestamp = update.arrival.time
+            elif update.HasField("departure") and update.departure.time:
+                timestamp = update.departure.time
+            else:
+                continue
+            arrivals.append(Arrival(trip_update.trip.route_id, update.stop_id, float(timestamp)))
+    return arrivals
 
-    Args:
-        trips_content: String content of trips.txt file
-        stops_content: String content of stops.txt file
-        nyc_tz: pytz timezone object (not string)
-        config: Config object (defaults to global Config if not provided)
-        max_retries: Maximum number of retry attempts per feed on failure
 
-    Returns:
-        List of dicts: [{'route_id': str, 'headsign': str, 'minutes': int, 'stop_id': str}, ...]
-        Returns stale cached data on failure if available, otherwise empty list.
-    """
-    cfg = config or Config
-    cache_ttl = getattr(cfg, "CACHE_TTL_SECONDS", 15)
-    stale_max = getattr(cfg, "STALE_CACHE_MAX_SECONDS", 300)
+# Feed health, as reported by ArrivalFetcher.health()
+HEALTH_OK = "ok"
+HEALTH_NO_DATA = "no_data"  # a feed that serves the watched stops is failing; others work
+HEALTH_OFFLINE = "offline"  # every feed is failing, which points at our own connection
 
-    # Return cached data if still fresh
-    now = time.monotonic()
-    if _cache["data"] and (now - _cache["timestamp"]) < cache_ttl:
-        logger.debug("Using cached train data")
-        return _cache["data"]
 
-    current_time_nyc = datetime.now(nyc_tz)
-    train_times = []
-    seen = set()  # deduplicate by (route_id, stop_id, minutes)
-    feeds_queried = 0
-    feeds_failed = 0
+class _FeedState:
+    def __init__(self):
+        self.arrivals = []
+        self.fetched_at = None  # time.monotonic() of last success
+        self.failing = False
+        self.serves_stops = False  # has this feed ever had trains at the watched stops?
 
-    for url in _ALL_FEED_URLS:
-        for attempt in range(max_retries):
+
+class ArrivalFetcher:
+    """Fetches and caches arrivals for a set of platforms across all MTA feeds."""
+
+    def __init__(self, stop_ids, cache_ttl=15, stale_max=300, timeout=10, feed_urls=FEED_URLS):
+        self.stop_ids = frozenset(stop_ids)
+        self.cache_ttl = cache_ttl
+        self.stale_max = stale_max
+        self.timeout = timeout
+        self.feed_urls = tuple(feed_urls)
+
+        self._states = {url: _FeedState() for url in self.feed_urls}
+        self.routes_seen = set()  # every route seen at the watched stops since startup
+        self._last_refresh = None
+        self._local = threading.local()
+        self._pool = ThreadPoolExecutor(max_workers=len(self.feed_urls), thread_name_prefix="feed")
+
+    def _session(self):
+        # One keep-alive session per worker thread (requests.Session is not guaranteed thread-safe)
+        session = getattr(self._local, "session", None)
+        if session is None:
+            session = self._local.session = requests.Session()
+        return session
+
+    def _fetch_one(self, url):
+        response = self._session().get(url, timeout=self.timeout)
+        response.raise_for_status()
+        return parse_feed(response.content, self.stop_ids)
+
+    def refresh(self):
+        """Fetch every feed concurrently, keeping the previous data for any feed that fails."""
+        self._last_refresh = time.monotonic()
+        futures = {url: self._pool.submit(self._fetch_one, url) for url in self.feed_urls}
+        for url, future in futures.items():
+            state = self._states[url]
+            name = url.rsplit("%2F", 1)[-1]
             try:
-                trips_stream = io.StringIO(trips_content)
-                stops_stream = io.StringIO(stops_content)
-
-                feed = NYCTFeed(url, trips_txt=trips_stream, stops_txt=stops_stream)
-                trains = feed.filter_trips(headed_for_stop_id=cfg.STOP_IDS)
-                feeds_queried += 1
-                logger.debug(f"Feed {url.split('/')[-1]}: {len(trains)} trains at stop")
-
-                for train in trains:
-                    stop_updates = [
-                        (stop_update.stop_id, stop_update.arrival)
-                        for stop_update in train.stop_time_updates
-                        if stop_update.stop_id in cfg.STOP_IDS
-                    ]
-
-                    for stop_id, arrival_time in stop_updates:
-                        if (
-                            arrival_time.tzinfo is None
-                            or arrival_time.tzinfo.utcoffset(arrival_time) is None
-                        ):
-                            arrival_time = nyc_tz.localize(arrival_time)
-
-                        minutes_away = (arrival_time - current_time_nyc).total_seconds() // 60
-
-                        if 1 <= minutes_away <= cfg.MAX_MINUTES_AWAY:
-                            key = (train.route_id, stop_id, int(minutes_away))
-                            if key in seen:
-                                continue
-                            seen.add(key)
-
-                            headsign = "".join(
-                                c
-                                for c in train.headsign_text.strip().replace('"', "")
-                                if c.isalnum() or c.isspace() or c == "-"
-                            )
-                            train_times.append({
-                                'route_id': train.route_id,
-                                'headsign': headsign,
-                                'minutes': int(minutes_away),
-                                'stop_id': stop_id
-                            })
-                break  # feed succeeded, move to next URL
-
+                state.arrivals = future.result()
+                state.fetched_at = time.monotonic()
+                if state.arrivals:
+                    state.serves_stops = True
+                    self.routes_seen.update(a.route_id for a in state.arrivals)
+                if state.failing:
+                    logger.info(f"Feed {name} recovered")
+                state.failing = False
             except Exception as e:
-                logger.error(f"Error fetching {url.split('/')[-1]} (attempt {attempt + 1}/{max_retries}): {e}")
-                if attempt < max_retries - 1:
-                    wait_time = 2 ** (attempt + 1)
-                    time.sleep(wait_time)
-                else:
-                    feeds_failed += 1
+                # Warn once per outage rather than on every refresh
+                log = logger.debug if state.failing else logger.warning
+                log(f"Feed {name} failed: {e}")
+                state.failing = True
 
-    result = sorted(train_times, key=lambda x: x['minutes'])
-    logger.debug(f"Fetched {len(result)} arrivals across {feeds_queried} feeds ({feeds_failed} failed)")
+    def arrivals(self, now=None, max_minutes=None):
+        """
+        Return upcoming arrivals sorted by time, refreshing the feeds if the cache has expired.
 
-    if result or feeds_queried > 0:
-        now = time.monotonic()
-        _cache["data"] = result
-        _cache["timestamp"] = now
-        _stale_cache["data"] = result
-        _stale_cache["timestamp"] = now
-        return result
+        Only arrivals between 1 and max_minutes away (inclusive) are returned.
+        """
+        mono = time.monotonic()
+        if self._last_refresh is None or mono - self._last_refresh >= self.cache_ttl:
+            self.refresh()
+            mono = time.monotonic()
 
-    # All feeds failed — try stale cache
-    if _stale_cache["data"] and (time.monotonic() - _stale_cache["timestamp"]) < stale_max:
-        stale_age = time.monotonic() - _stale_cache["timestamp"]
-        logger.warning(f"All feeds failed. Serving stale cache (age: {stale_age:.0f}s)")
-        return _stale_cache["data"]
+        now = time.time() if now is None else now
+        upper = float("inf") if max_minutes is None else max_minutes
+        result = [
+            arrival
+            for state in self._states.values()
+            if state.fetched_at is not None and mono - state.fetched_at <= self.stale_max
+            for arrival in state.arrivals
+            if 1 <= arrival.minutes_away(now) <= upper
+        ]
+        return sorted(result, key=lambda a: a.timestamp)
 
-    logger.error("All feeds failed and no stale cache available. Returning empty list.")
-    return []
+    def health(self):
+        """Classify the current state of the feeds (see the HEALTH_* constants)."""
+        states = self._states.values()
+        if all(s.failing for s in states):
+            return HEALTH_OFFLINE
+        if any(s.failing and s.serves_stops for s in states):
+            return HEALTH_NO_DATA
+        return HEALTH_OK
+
+    def close(self):
+        self._pool.shutdown(wait=False, cancel_futures=True)
